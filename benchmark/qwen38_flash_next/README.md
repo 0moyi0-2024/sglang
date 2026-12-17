@@ -159,7 +159,7 @@ SGLang PR 还在继续完善。时间有限，2026-12-17 交接版的精度只�
 | 950DT TP8 | 179/198（90.40%） | 116/134（86.57%） |
 
 - [GPQA Diamond](https://www.modelscope.cn/datasets/AI-ModelScope/gpqa_diamond) 从 ModelScope 下载 `train.jsonl`。用 EvalScope 跑全部 198 题，开启思考，温度 0.9，每题采样一次。评测时上下文开到 262144，启动脚本默认是 65536。
-- [MathVision testmini](https://huggingface.co/datasets/Misraj/MathVision_testmini) 从 Hugging Face 下载 `data/testmini-00000-of-00001.parquet`。这是 Misraj 去掉多图题后整理的单图版，共 246 题。我们只测了其中的 134 道五选一题，开启思考，推理强度为 `low`，温度为 0。
+- [MathVision testmini](https://www.modelscope.cn/datasets/Misraj/MathVision_testmini) 从 ModelScope 下载 `data/testmini-00000-of-00001.parquet`。这是 Misraj 去掉多图题后整理的单图版，共 246 题。我们只测了其中的 134 道五选一题，开启思考，推理强度为 `low`，温度为 0。
 
 **复现时注意**
 
