@@ -112,6 +112,9 @@ class GBSAMetadata:
         )
         self.heads = heads
         self.max_query = max_query
+        # Host key of the per-row counts the current schedule was built from;
+        # unknown until a host-side hint (or the first refresh) records it.
+        self._schedule_counts_key = None
         self.schedule = self._build_schedule()
 
     def _build_schedule(self):
@@ -126,14 +129,24 @@ class GBSAMetadata:
             **self.options,
         )
 
-    def refresh_graph(self, visible):
-        """Update lengths and the schedule at the addresses recorded in the graph."""
+    def refresh_graph(self, visible, counts_hint=None):
+        """Update lengths and the schedule at the addresses recorded in the graph.
+
+        The schedule only depends on per-row block counts plus fixed shapes and
+        cu_seqlens_q; seqused_kv is still copied for the main GBSA kernel.
+        counts_hint is the host-side expected per-row counts; when it matches the
+        counts the current schedule was built from, the rebuild is skipped.
+        """
         self.options["seqused_kv"].copy_(visible.clamp_min(_GBSA_MIN_KV_LENGTH))
+        hint_key = None if counts_hint is None else tuple(int(x) for x in counts_hint)
+        if hint_key is not None and hint_key == self._schedule_counts_key:
+            return
         schedule_counts = (visible // self.profile.compress_ratio).clamp_max(
             self.profile.block_topk
         )
         self.schedule_counts.copy_(schedule_counts)
         self.schedule.copy_(self._build_schedule())
+        self._schedule_counts_key = hint_key
 
 
 def _gbsa(q, k, v, blocks, scale, metadata: GBSAMetadata):

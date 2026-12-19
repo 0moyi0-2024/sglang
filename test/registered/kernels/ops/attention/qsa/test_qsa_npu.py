@@ -460,5 +460,175 @@ def test_qsa_pool_write_and_padding(monkeypatch, fia):
             torch.testing.assert_close(flat[locations.long()], updates, atol=0, rtol=0)
 
 
+def test_gbsa_schedule_cache_skips_unchanged_counts(monkeypatch):
+    from sglang.srt.hardware_backend.npu.attention import qsa
+    from sglang.srt.hardware_backend.npu.attention.qsa import GBSAMetadata
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
+
+    calls = []
+
+    def fake_build(block_ids, schedule_counts, *args, **kwargs):
+        calls.append(schedule_counts.clone())
+        return schedule_counts.new_empty(schedule_counts.shape)
+
+    monkeypatch.setattr(
+        qsa.attention,
+        "generic_block_sparse_attention_metadata",
+        fake_build,
+        raising=False,
+    )
+    profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=128, budget=2048, compress_ratio=4
+    )
+    pages = torch.zeros((2, 4), dtype=torch.int32, device="npu")
+    lengths = torch.tensor([100, 103], dtype=torch.int32, device="npu")
+    gbsa = GBSAMetadata(
+        pages,
+        torch.arange(3, dtype=torch.int64, device="npu"),
+        lengths,
+        lengths.clone(),
+        (24, 2, 256),
+        1,
+        profile=profile,
+        page_size=16,
+    )
+    assert len(calls) == 1
+    assert gbsa.schedule_counts[0].tolist() == [25, 25]
+
+    # First hinted refresh records the key (the capture build key is unknown).
+    gbsa.refresh_graph(
+        torch.tensor([102, 103], dtype=torch.int32, device="npu"), (25, 25)
+    )
+    assert len(calls) == 2
+    assert gbsa.options["seqused_kv"].tolist() == [102, 103]
+
+    # Same block counts: only seqused_kv is copied, schedule is reused.
+    gbsa.refresh_graph(
+        torch.tensor([102, 103], dtype=torch.int32, device="npu"), (25, 25)
+    )
+    assert len(calls) == 2
+
+    # Crossing a compression boundary rebuilds the schedule.
+    gbsa.refresh_graph(
+        torch.tensor([104, 103], dtype=torch.int32, device="npu"), (26, 25)
+    )
+    assert len(calls) == 3
+    assert gbsa.schedule_counts[0].tolist() == [26, 25]
+
+    # No hint always rebuilds and forgets the key.
+    gbsa.refresh_graph(torch.tensor([104, 103], dtype=torch.int32, device="npu"))
+    assert len(calls) == 4
+    gbsa.refresh_graph(
+        torch.tensor([104, 103], dtype=torch.int32, device="npu"), (26, 25)
+    )
+    assert len(calls) == 5
+
+
+@pytest.mark.parametrize(
+    "mode,bs,seq_lens_cpu,extend_len,num_padding,seq_offset",
+    [
+        pytest.param(
+            ForwardMode.DECODE,
+            3,
+            [100, 103, 1],
+            0,
+            1,
+            3,
+            id="decode-padded-seq-offset",
+        ),
+        pytest.param(
+            ForwardMode.TARGET_VERIFY,
+            2,
+            [101, 7],
+            4,
+            1,
+            0,
+            id="verify-padded",
+        ),
+    ],
+)
+def test_gbsa_counts_hint_matches_row_metadata(
+    mode, bs, seq_lens_cpu, extend_len, num_padding, seq_offset
+):
+    from sglang.srt.hardware_backend.npu.attention.qsa import GBSAMetadata
+    from sglang.srt.layers.attention.qsa.config import QSAProfile
+    from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
+
+    def rows(*shape):
+        return torch.zeros(shape, dtype=torch.int32, device="npu")
+
+    num_rows = bs * extend_len if mode.is_target_verify() else bs
+    indexer = SimpleNamespace(
+        compress_ratio=4,
+        graph_compressed_page_table=rows(num_rows, 2),
+        graph_compressed_lengths=rows(num_rows),
+        graph_write_locs=rows(num_rows),
+        graph_prefix_lengths=rows(num_rows),
+        decode_logical_positions=rows(num_rows),
+        pending_ring_slots=rows(num_rows),
+        graph_ring_group_locs=rows(num_rows, 4),
+    )
+    metadata = SimpleNamespace(
+        indexer_metadata=indexer,
+        sequence_lengths=rows(num_rows),
+        row_req_pool_indices=rows(num_rows),
+    )
+    requests = torch.arange(1, bs + 1, dtype=torch.int32, device="npu")
+    table = torch.arange((bs + 1) * 512, dtype=torch.int32, device="npu").view(
+        bs + 1, 512
+    )
+    seq_lens = torch.tensor(seq_lens_cpu, dtype=torch.int32, device="npu")
+    spec_info = (
+        SimpleNamespace(topk=1, draft_token_num=extend_len)
+        if mode.is_target_verify()
+        else None
+    )
+    profile = QSAProfile(
+        n_heads=4, kv_heads=1, head_dim=128, budget=2048, compress_ratio=4
+    )
+    hint = QwenSparseAttnBackend._gbsa_counts_hint(
+        bs=bs,
+        num_rows=num_rows,
+        seq_lens_cpu=torch.tensor(seq_lens_cpu, dtype=torch.int32),
+        forward_mode=mode,
+        spec_info=spec_info,
+        num_padding=num_padding,
+        seq_offset=seq_offset,
+        profile=profile,
+    )
+    launch_graph_metadata(
+        mode=1 if mode.is_target_verify() else 0,
+        bs=bs,
+        num_rows=num_rows,
+        seq_lens=seq_lens,
+        req_pool_indices=requests,
+        extend_lens=None,
+        extend_len=extend_len,
+        num_padding=num_padding,
+        metadata=metadata,
+        req_to_token=table,
+        pool=SimpleNamespace(
+            qsa_compressed_page_size=16,
+            qsa_ring_size=qsa_pending_ring_size(4, 4),
+        ),
+        seq_offset=seq_offset,
+    )
+    assert hint is not None
+    # The hint must match what GBSAMetadata derives from the device lengths.
+    pages = torch.zeros((num_rows, 2), dtype=torch.int32, device="npu")
+    cu_q = torch.arange(num_rows + 1, dtype=torch.int64, device="npu")
+    gbsa = GBSAMetadata(
+        pages,
+        cu_q,
+        metadata.sequence_lengths,
+        metadata.sequence_lengths,
+        (24, 2, 256),
+        1,
+        profile=profile,
+        page_size=16,
+    )
+    assert hint == gbsa.schedule_counts[0].tolist()
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))

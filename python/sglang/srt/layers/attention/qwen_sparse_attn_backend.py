@@ -1329,6 +1329,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             # Host-fallback staging only (non-CUDA pools): an explicit
             # slow-path readback, never the serving path.
             seq_lens_cpu = seq_lens[:bs].cpu()
+        row_lengths = None
         if self._is_speculative_paged_mode(forward_mode):
             row_lengths, row_req_pool_indices, row_prefix_lengths = (
                 self._graph_speculative_layout(
@@ -1359,11 +1360,75 @@ class QwenSparseAttnBackend(AttentionBackend):
             # [NPU QSA block path] Replay fallback updated the page table and lengths.
             # Use them to refresh GBSA and indexer inputs.
             indexer = metadata.indexer_metadata
-            metadata.npu_attention.per_query_gbsa_metadata.refresh_graph(
-                indexer.sequence_lengths
-            )
+            gbsa = metadata.npu_attention.per_query_gbsa_metadata
+            if row_lengths is not None:
+                profile = gbsa.profile
+                counts_hint = [
+                    min(int(x) // profile.compress_ratio, profile.block_topk)
+                    for x in row_lengths.tolist()
+                ]
+            else:
+                counts_hint = self._gbsa_counts_hint(
+                    bs=bs,
+                    num_rows=bs,
+                    seq_lens_cpu=seq_lens_cpu,
+                    forward_mode=forward_mode,
+                    spec_info=spec_info,
+                    num_padding=0,
+                    seq_offset=0,
+                    profile=gbsa.profile,
+                )
+            gbsa.refresh_graph(indexer.sequence_lengths, counts_hint)
             indexer.npu_qsa.refresh_graph(indexer)
         self.forward_metadata = metadata
+
+    @staticmethod
+    def _gbsa_counts_hint(
+        *,
+        bs,
+        num_rows,
+        seq_lens_cpu,
+        forward_mode,
+        spec_info,
+        num_padding,
+        seq_offset,
+        profile,
+    ):
+        """Host-side per-row GBSA block counts matching the graph row kernel.
+
+        Mirrors _qsa_graph_row_metadata_kernel's seq_len rules so GBSAMetadata
+        can skip rebuilding its schedule when the counts are unchanged. Draft
+        extend v2 has per-request extend lengths and returns None to rebuild.
+        """
+        if seq_lens_cpu is None or profile is None:
+            return None
+        if forward_mode is not None and forward_mode.is_draft_extend_v2():
+            return None
+        if isinstance(seq_lens_cpu, torch.Tensor):
+            base = seq_lens_cpu[:bs].detach().cpu().to(torch.int32).tolist()
+        else:
+            base = [int(x) for x in seq_lens_cpu[:bs]]
+        if len(base) < bs:
+            return None
+        ratio = int(profile.compress_ratio)
+        block_topk = int(profile.block_topk)
+        real_reqs = max(0, bs - max(0, min(int(num_padding or 0), bs)))
+        counts = []
+        if forward_mode is not None and forward_mode.is_target_verify():
+            extend_len = int(getattr(spec_info, "draft_token_num", 0) or 0)
+            if extend_len <= 0 or num_rows != bs * extend_len:
+                return None
+            for row in range(num_rows):
+                req = row // extend_len
+                visible = base[req] + (row % extend_len) + 1 if req < real_reqs else 1
+                counts.append(min(visible // ratio, block_topk))
+        else:
+            if num_rows != bs:
+                return None
+            for row in range(bs):
+                visible = base[row] + seq_offset if row < real_reqs else 1
+                counts.append(min(visible // ratio, block_topk))
+        return counts
 
     def _can_replay_with_gpu_kernels(self, metadata, seq_lens) -> bool:
         if self.req_to_token is None:
@@ -1461,9 +1526,18 @@ class QwenSparseAttnBackend(AttentionBackend):
         if _is_npu and indexer.npu_qsa is not None:
             # [NPU QSA block path] Device fast path updated the page table and lengths.
             # Use them to refresh GBSA and indexer inputs.
-            metadata.npu_attention.per_query_gbsa_metadata.refresh_graph(
-                indexer.sequence_lengths
+            gbsa = metadata.npu_attention.per_query_gbsa_metadata
+            counts_hint = self._gbsa_counts_hint(
+                bs=bs,
+                num_rows=num_rows,
+                seq_lens_cpu=seq_lens_cpu,
+                forward_mode=forward_mode,
+                spec_info=spec_info,
+                num_padding=num_padding,
+                seq_offset=seq_offset,
+                profile=gbsa.profile,
             )
+            gbsa.refresh_graph(indexer.sequence_lengths, counts_hint)
             indexer.npu_qsa.refresh_graph(indexer)
 
     def _update_qsa_cuda_graph_metadata(
