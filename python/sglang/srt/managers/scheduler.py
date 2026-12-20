@@ -5628,6 +5628,7 @@ class Scheduler(
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
+        running_loras = None
         if self.enable_lora:
             running_reqs = running_batch.reqs
             if get_parallel().pp_size > 1:
@@ -5653,18 +5654,10 @@ class Scheduler(
                     ),
                 )
 
-        with PrefillMatcher(
-            tree_cache=self.tree_cache,
-            allocator=self.token_to_kv_pool_allocator,
-            budget=adder.memory_budget,
-            queue_size=len(self.waiting_queue),
-        ) as matcher:
-            self._scan_waiting_queue(
-                adder,
-                running_batch,
-                matcher,
-                running_loras if self.enable_lora else None,
-            )
+        with self.tree_cache.prefill_scan(
+            adder.memory_budget, queue_size=len(self.waiting_queue)
+        ) as match:
+            self._scan_waiting_queue(adder, running_batch, match, running_loras)
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -5799,9 +5792,10 @@ class Scheduler(
         self,
         adder: PrefillAdder,
         running_batch: ScheduleBatch,
-        matcher: PrefillMatcher,
+        match: PrefillMatcher,
         running_loras: Optional[set[Optional[str]]],
     ) -> None:
+        """Admit compatible waiting requests and abort permanently unschedulable ones."""
         if (
             adder.chunked_req_waits
             and self.disaggregation_mode == DisaggregationMode.PREFILL
@@ -5826,7 +5820,9 @@ class Scheduler(
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.chunked_req_waits or adder.budget_state() == AddReqResult.OTHER:
                 break
-            if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
+            if running_loras is not None and not self.can_schedule_lora_req(
+                req, running_loras
+            ):
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
@@ -5895,7 +5891,7 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
-            with matcher.match(req) as keep_match:
+            with match(req) as scope:
                 if adder.should_defer(req):
                     break
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(
@@ -5910,9 +5906,14 @@ class Scheduler(
                     has_chunked_req=(self.chunked_req is not None),
                     truncation_align_size=self.truncation_align_size,
                 )
+                if outcome.scan_verdict == AddReqResult.UNSCHEDULABLE:
+                    assert not outcome.admitted
+                    # No holder can free enough memory for a later retry.
+                    unschedulable.append(req)
+                    continue
                 if outcome.admitted:
-                    keep_match()
-                    if self.enable_lora:
+                    scope.keep()
+                    if running_loras is not None:
                         running_loras.add(req.lora_id)
 
                 if outcome.scan_verdict == AddReqResult.NO_TOKEN:
@@ -5921,14 +5922,8 @@ class Scheduler(
                     )
                     if not outcome.admitted:
                         self.prefill_admission_no_token = True
-
-            if outcome.scan_verdict == AddReqResult.UNSCHEDULABLE:
-                # Nothing holding memory will give it back: waiting would
-                # keep the request queued forever.
-                unschedulable.append(req)
-                continue
-            if outcome.scan_verdict != AddReqResult.CONTINUE:
-                break
+                if outcome.scan_verdict != AddReqResult.CONTINUE:
+                    break
 
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
