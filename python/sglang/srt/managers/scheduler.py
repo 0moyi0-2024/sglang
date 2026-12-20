@@ -5761,27 +5761,24 @@ class Scheduler(
                     if bounded_active:
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
-            prev_can_run_len = len(adder.can_run_list)
-            res = adder.add_one_req(
+            outcome = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
-            if self.enable_lora and len(adder.can_run_list) > prev_can_run_len:
+            if self.enable_lora and outcome.admitted:
                 running_loras.add(req.lora_id)
 
-            if res != AddReqResult.CONTINUE:
-                if res == AddReqResult.NO_TOKEN:
+            if outcome.verdict != AddReqResult.CONTINUE:
+                if outcome.verdict == AddReqResult.NO_TOKEN:
                     running_batch.batch_is_full = adder.batch_is_full_after_rejection(
                         req
                     )
-                # The current request can be admitted even when the scan stops.
-                added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
-                if not added:
+                if not outcome.admitted:
                     matcher.discard(req, before_match)
-                    if res == AddReqResult.NO_TOKEN:
+                    if outcome.verdict == AddReqResult.NO_TOKEN:
                         self.prefill_admission_no_token = True
-                if res == AddReqResult.UNSCHEDULABLE and not added:
+                if outcome.verdict == AddReqResult.UNSCHEDULABLE:
                     # Nothing holding memory will give it back: waiting would
                     # keep the request queued forever.
                     unschedulable.append(req)
