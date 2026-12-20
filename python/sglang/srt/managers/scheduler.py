@@ -405,7 +405,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     forward_steps_of,
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
-from sglang.srt.mem_cache.prefill_match import PrefillMatcher, PrefixMatchMode
+from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
@@ -5655,9 +5655,9 @@ class Scheduler(
                 )
 
         with self.tree_cache.prefill_scan(
-            adder.memory_budget, queue_size=len(self.waiting_queue)
-        ) as match:
-            self._scan_waiting_queue(adder, running_batch, match, running_loras)
+            adder.memory_budget, num_candidates=len(self.waiting_queue)
+        ) as scan:
+            self._scan_waiting_queue(adder, running_batch, scan, running_loras)
 
         return self._finish_prefill_batch(
             adder,
@@ -5669,7 +5669,7 @@ class Scheduler(
         self,
         adder: PrefillAdder,
         running_batch: ScheduleBatch,
-        match: PrefillMatcher,
+        scan: PrefillScan,
         running_loras: Optional[set[Optional[str]]],
     ) -> None:
         """Admit compatible waiting requests and abort permanently unschedulable ones."""
@@ -5768,7 +5768,7 @@ class Scheduler(
                     # marks the staged span below once it is surfaced.
                     req.host_hit_is_storage = False
 
-            with match(req) as scope:
+            with scan.match(req) as scope:
                 if adder.should_defer(req):
                     break
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(
