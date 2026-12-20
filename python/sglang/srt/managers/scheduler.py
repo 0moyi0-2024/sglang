@@ -5784,7 +5784,6 @@ class Scheduler(
                     truncation_align_size=self.truncation_align_size,
                 )
                 if outcome.scan_verdict == AddReqResult.UNSCHEDULABLE:
-                    assert not outcome.admitted
                     # No holder can free enough memory for a later retry.
                     unschedulable.append(req)
                     continue
