@@ -328,28 +328,24 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
 
     def test_reservations_leave_a_dcp_checkpoint_or_the_final_tail(self):
         """A short waiter can strand a continuation below its checkpoint grid."""
-        with get_context().override_server_args(
-            mamba_radix_cache_strategy="extra_buffer",
-            dcp_size=2,
-            _mamba_cache_chunk_size=64,
+        for remaining, budget, sizes, expected in (
+            (1024, 256, [224], 256),
+            (1024, 256, [96, 104], 160),
+            (1024, 256, [96, 96], 64),
+            (1024, 48, [40], 8),
+            (43, 80, [32], 48),
+            (43, 79, [32], 79),
         ):
-            for remaining, budget, sizes, expected in (
-                (1024, 256, [224], 256),
-                (1024, 256, [96, 104], 160),
-                (1024, 256, [96, 96], 64),
-                (1024, 48, [40], 8),
-                (43, 80, [32], 48),
-                (43, 79, [32], 79),
-            ):
-                with self.subTest(remaining=remaining, budget=budget, sizes=sizes):
-                    limit = self.planner.next_chunk_tokens(
-                        self.make_req("continuation", remaining, cached=64),
-                        [self.make_req(str(i), n) for i, n in enumerate(sizes)],
-                        budget,
-                        page_size=8,
-                        processed_tokens=0,
-                    )
-                    self.assertEqual(limit, expected)
+            with self.subTest(remaining=remaining, budget=budget, sizes=sizes):
+                limit = self.planner.next_chunk_tokens(
+                    self.make_req("continuation", remaining, cached=64),
+                    [self.make_req(str(i), n) for i, n in enumerate(sizes)],
+                    budget,
+                    page_size=8,
+                    mamba_chunk_grid=64,
+                    processed_tokens=0,
+                )
+                self.assertEqual(limit, expected)
 
     def test_chunk_limit_reserves_whole_pages_only_for_requests_ranked_ahead(self):
         page = 256

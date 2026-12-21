@@ -32,10 +32,7 @@ from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanke
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
-from sglang.srt.managers.scheduler_components.prefill_admission import (
-    PrefillAdder,
-    mamba_prefill_chunk_grid,
-)
+from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -522,6 +519,7 @@ class SchedulePlanner:
         page_size: int,
         *,
         processed_tokens: int,
+        mamba_chunk_grid: int = 1,
     ) -> int:
         """The most tokens the chunked request may take this pass out of
         ``budget``; 0 skips it."""
@@ -535,10 +533,9 @@ class SchedulePlanner:
         )
         # A sub-grid cut can cost DCP every later checkpoint. Protect one
         # interval when it fits, or just the page-rounded final tail.
-        grid = mamba_prefill_chunk_grid(self.tree_cache)
         minimum = page_size
-        if page_size < grid <= budget:
-            minimum = ceil_div(min(remaining, grid), page_size) * page_size
+        if page_size < mamba_chunk_grid <= budget:
+            minimum = ceil_div(min(remaining, mamba_chunk_grid), page_size) * page_size
         reserved = 0
         for req in waiting_queue:
             work = prefill_work(self.tree_cache, req)

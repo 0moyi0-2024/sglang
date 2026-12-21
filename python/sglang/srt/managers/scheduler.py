@@ -5634,6 +5634,7 @@ class Scheduler(
                     self.waiting_queue,
                     chunk_tokens,
                     self.page_size,
+                    mamba_chunk_grid=adder.mamba_chunk_grid,
                     processed_tokens=self.processed_tokens_counter,
                 )
             if (
