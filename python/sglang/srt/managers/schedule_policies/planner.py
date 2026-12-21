@@ -32,7 +32,10 @@ from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanke
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    PrefillAdder,
+    mamba_prefill_chunk_grid,
+)
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -530,6 +533,12 @@ class SchedulePlanner:
         chunked_rank = self.ranker.prefill_rank(
             chunked_req, remaining, processed_tokens
         )
+        # A sub-grid cut can cost DCP every later checkpoint. Protect one
+        # interval when it fits, or just the page-rounded final tail.
+        grid = mamba_prefill_chunk_grid(self.tree_cache)
+        minimum = page_size
+        if page_size < grid <= budget:
+            minimum = ceil_div(min(remaining, grid), page_size) * page_size
         reserved = 0
         for req in waiting_queue:
             work = prefill_work(self.tree_cache, req)
@@ -541,7 +550,7 @@ class SchedulePlanner:
             charge += PrefillAdder._replay_len(req, cached)
             if (
                 self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
-                or reserved + charge > budget - page_size
+                or reserved + charge > budget - minimum
             ):
                 break
             reserved += charge
