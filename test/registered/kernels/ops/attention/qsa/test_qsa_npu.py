@@ -460,5 +460,143 @@ def test_qsa_pool_write_and_padding(monkeypatch, fia):
             torch.testing.assert_close(flat[locations.long()], updates, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize(
+    "compress_ratio,tail_width,width",
+    [
+        (4, 4, 512),
+        (4, 8, 512),
+        (2, 5, 128),
+        (4, 7, 64),
+    ],
+)
+def test_draft_block_indices_lookup_matches_reference(
+    compress_ratio, tail_width, width
+):
+    from sglang.srt.hardware_backend.npu.attention.qsa import DraftBlockIndices
+
+    torch.manual_seed(17)
+    num_requests = 8
+    state = DraftBlockIndices(
+        layer_ids=[3],
+        num_requests=num_requests,
+        tail_width=tail_width,
+        device="npu",
+        token_topk=width * compress_ratio,
+        compress_ratio=compress_ratio,
+    )
+    assert state.use_triton_lookup
+    # Mix empty, partial, duplicated and full rows to exercise slot replacement.
+    for row in range(num_requests):
+        count = [0, 1, width // 2, width - 1, width, width // 3, 2, width][row]
+        if count:
+            if row % 2:
+                values = torch.arange(count, dtype=torch.int32)
+            else:
+                values = torch.randint(
+                    0, max(width // 2, 1), (count,), dtype=torch.int32
+                )
+            state.indices[0, row, :count] = values.to("npu")
+    state.captured_len[0, :num_requests].copy_(
+        torch.tensor(
+            [1, compress_ratio, 3 * compress_ratio, width * compress_ratio,
+             width * compress_ratio - 1, 2 * compress_ratio + 1, 0,
+             width * compress_ratio],
+            dtype=torch.int32,
+            device="npu",
+        )
+    )
+    req_pool_indices = torch.tensor(
+        [7, 2, 0, 5, 1, 3, 6, 4], dtype=torch.int32, device="npu"
+    )
+    positions = torch.tensor(
+        [0, compress_ratio - 1, compress_ratio, 3 * compress_ratio + 2,
+         width * compress_ratio + tail_width, 1, 0,
+         width * compress_ratio + compress_ratio - 1],
+        dtype=torch.int64,
+        device="npu",
+    )
+    before = state.indices[0, req_pool_indices.long()].clone()
+    expected = state._lookup_reference(
+        0, req_pool_indices.long(), positions
+    ).clone()
+    actual = state.lookup(req_pool_indices, positions, layer_id=3)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    # The lookup must not mutate the captured rows.
+    stored = state.indices[0, req_pool_indices.long()]
+    torch.testing.assert_close(stored, before, atol=0, rtol=0)
+
+
+def test_draft_block_indices_lookup_handles_empty_rows_and_graph_replay():
+    from sglang.srt.hardware_backend.npu.attention.qsa import DraftBlockIndices
+
+    state = DraftBlockIndices(
+        layer_ids=[0],
+        num_requests=4,
+        tail_width=8,
+        device="npu",
+        token_topk=512 * 4,
+        compress_ratio=4,
+    )
+    empty_rows = torch.empty(0, dtype=torch.int32, device="npu")
+    positions = torch.empty(0, dtype=torch.int64, device="npu")
+    empty = state.lookup(empty_rows, positions, layer_id=0)
+    assert empty.shape == (0, 512)
+
+    state.indices[0, 1, :100] = torch.arange(100, dtype=torch.int32, device="npu")
+    state.captured_len[0].fill_(400)
+    req_pool_indices = torch.tensor([1, 2, 3], dtype=torch.int32, device="npu")
+    positions = torch.tensor([400, 399, 401], dtype=torch.int64, device="npu")
+    state.indices[0, 2, 0] = -1
+    state.indices[0, 3, :512] = torch.arange(
+        512, dtype=torch.int32, device="npu"
+    )
+    expected = state._lookup_reference(
+        0, req_pool_indices.long(), positions
+    ).clone()
+    state.lookup(req_pool_indices, positions, layer_id=0)
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        output = state.lookup(req_pool_indices, positions, layer_id=0)
+    graph.replay()
+    torch.npu.synchronize()
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+    positions.copy_(torch.tensor([408, 408, 405], dtype=torch.int64, device="npu"))
+    graph.replay()
+    torch.npu.synchronize()
+    expected = state._lookup_reference(
+        0, req_pool_indices.long(), positions
+    ).clone()
+    torch.testing.assert_close(output, expected, atol=0, rtol=0)
+
+
+def test_draft_block_indices_lookup_falls_back_above_kernel_width():
+    from sglang.srt.hardware_backend.npu.attention.qsa import (
+        DraftBlockIndices,
+        _DRAFT_BLOCK_MAX_WIDTH,
+    )
+
+    width = _DRAFT_BLOCK_MAX_WIDTH + 1
+    state = DraftBlockIndices(
+        layer_ids=[0],
+        num_requests=2,
+        tail_width=4,
+        device="npu",
+        token_topk=width * 4,
+        compress_ratio=4,
+    )
+    assert not state.use_triton_lookup
+    state.indices[0, 1, :3] = torch.tensor(
+        [5, 7, 9], dtype=torch.int32, device="npu"
+    )
+    state.captured_len[0, 1] = 12
+    req_pool_indices = torch.tensor([1], dtype=torch.int32, device="npu")
+    positions = torch.tensor([13], dtype=torch.int32, device="npu")
+    expected = state._lookup_reference(
+        0, req_pool_indices.long(), positions.long()
+    )
+    actual = state.lookup(req_pool_indices, positions, layer_id=0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
