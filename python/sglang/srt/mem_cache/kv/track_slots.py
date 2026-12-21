@@ -46,7 +46,7 @@ def resolve_request_track_slots(
     pool,
     req_pool_indices: torch.Tensor,
     reqs: list[Req],
-    track_positions: list[int] | None = None,
+    track_positions: list[int] | tuple[int, ...] | None = None,
 ) -> RequestTrackSlots:
     """A verify plan can override a position only while its request owns a buffer."""
     positions = []
