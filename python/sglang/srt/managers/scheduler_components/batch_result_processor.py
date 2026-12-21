@@ -63,6 +63,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 
@@ -1903,7 +1904,8 @@ class SchedulerBatchResultProcessor:
         """Settle a row whose finish state is up to date. ``output_emitted`` is
         set for a row emit_decode_output already streamed: its completion time
         and customized info were taken there."""
-        settle_decode_tracking(self.tree_cache, req, batch, result, i)
+        verify = VerifyProgress.from_result(req, result, i)
+        settle_decode_tracking(self.tree_cache, req, batch, i, verify=verify)
 
         if (
             get_disagg().disaggregation_decode_enable_offload_kvcache
@@ -1912,7 +1914,7 @@ class SchedulerBatchResultProcessor:
             self.decode_offload_manager.offload_incremental(req)
 
         if req.finished():
-            if not can_publish_finished_state(self.tree_cache, req, result, i):
+            if not can_publish_finished_state(self.tree_cache, req, verify):
                 req.skip_radix_cache_insert = True
 
             # isinstance narrowing: create_worker may also return plain
