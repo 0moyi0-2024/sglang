@@ -8,10 +8,10 @@ from dataclasses import dataclass
 from itertools import accumulate
 from typing import TYPE_CHECKING
 
-import msgspec
 import torch
 
 from sglang.kernels.ops.mamba.sconv_tracking import exact_track_seqlen
+from sglang.srt.mem_cache.kv.track_slots import StateTrackMetadata
 from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
@@ -42,26 +42,24 @@ def encode_track_seqlen(
     return row.depth + 1
 
 
-class PrefillTrackMetadata(msgspec.Struct, frozen=True):
-    mask_cpu: list[bool]
-    seqlens_cpu: list[int]
-    mask: torch.Tensor
-    seqlens: torch.Tensor
-
-
 def build_prefill_track_metadata(
-    checkpoints: "PrefillCheckpoints", reqs: list["Req"], device: torch.device
-) -> PrefillTrackMetadata:
+    checkpoints: "PrefillCheckpoints",
+    reqs: list["Req"],
+    device: torch.device,
+    *,
+    indices: torch.Tensor,
+) -> StateTrackMetadata:
     mask = [row.depth is not None for row in checkpoints.rows]
     lengths = [
         encode_track_seqlen(row, req, snapshots=checkpoints.snapshots)
         for row, req in zip(checkpoints.rows, reqs, strict=True)
     ]
-    return PrefillTrackMetadata(
-        mask,
-        lengths,
-        async_h2d(mask, dtype=torch.bool, device=device),
-        async_h2d(lengths, dtype=torch.int64, device=device),
+    return StateTrackMetadata(
+        indices=indices,
+        mask_cpu=mask,
+        seqlens_cpu=lengths,
+        mask=async_h2d(mask, dtype=torch.bool, device=device),
+        seqlens=async_h2d(lengths, dtype=torch.int64, device=device),
     )
 
 
